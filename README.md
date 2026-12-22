@@ -190,12 +190,12 @@ PASS  a plausible-looking --unpublish is refused, because this tool changes noth
 PASS  the harness records a false check, a missing exception, a wrong exception, an argv argparse accepted, two bad enumerations, four bad url comparisons and three bad calls as thirteen failures, so a broken tool turns this self-test red  <-- pinned defect
 ...
 --------------------------------------------------------------------
-680 assertions, 0 failed
+701 assertions, 0 failed
 ```
 
 ## Requirements
 
-Python 3.9 or newer. The final file's self-test printed `680 assertions, 0 failed` on Windows 3.9.25, 3.10.20, 3.12.10 and 3.13.2, and on Linux 3.12.3 (run on the festie host with `python3 -W error`). The file parses under the 3.9 grammar (`ast.parse` with `feature_version=(3, 9)`) and uses no f-strings. Standard library only: `urllib`, `json`, `os`, `sys`, `ssl`, `io`, `csv`,
+Python 3.9 or newer. The final file's self-test printed `701 assertions, 0 failed` on Windows 3.9.25, 3.10.20, 3.11.15 and 3.13.2, and on Linux 3.12. The file parses under the 3.9 grammar (`ast.parse` with `feature_version=(3, 9)`) and uses no f-strings. Standard library only: `urllib`, `json`, `os`, `sys`, `ssl`, `io`, `csv`,
 `argparse`, `datetime`, `getpass` and `re`, and `threading`, `http.server`, `tempfile`, `shutil` and `runpy` in the self-test. It
 runs on a plain `python3`. It was not run on ArcGIS Pro's own interpreter, so that is untested here. `arcpy` is not used and the `arcgis` package
 is not needed.
@@ -242,6 +242,8 @@ python ghostsvc.py --server https://gis.example.com/arcgis \
 | `--username` | none | Generate a token for this user. |
 | `--admin` | off | Read the catalog from `/admin/services`. Needs a server administrator token, and finds stopped services. |
 | `--no-probe` | off | Skip the anonymity probe. Ghosts and orphans are still reported. |
+| `--expect` | none | A file that says which services are meant to be public. The run fails on any difference from it. |
+| `--save-expected` | off | Write `--expect` from what this run saw. Needs `--apply`. |
 | `--out` | none | File to write the report to. |
 | `--format` | `json` | `json` or `csv`. |
 | `--num` | `100` | Search rows per page. Clamped to 100, which is all the portal gives. |
@@ -250,7 +252,7 @@ python ghostsvc.py --server https://gis.example.com/arcgis \
 | `--max-folders` | `512` | Give up on the catalog walk rather than following a folder loop. |
 | `--host-alias` | none | `ITEMHOST=SERVERHOST`. Treat portal items on `ITEMHOST` as items on `SERVERHOST`, for items registered under a public host name. Bare host names only. Repeatable. Used for matching only. |
 | `--insecure` | off | Skip TLS verification. Refused together with `--username`. |
-| `--apply` | off | Write the report file. Without it nothing is written. |
+| `--apply` | off | Write the report file and the `--save-expected` file. Without it nothing is written. |
 | `--self-test` | off | Run the offline assertions and exit. |
 
 There is no `--password` flag, and there never will be. `argv` is readable by every process on the
@@ -263,7 +265,7 @@ parameter, and urllib answers a url it cannot open by quoting that whole url bac
 
 ## What it reports
 
-Four kinds over three ideas. GHOST is a running service with no portal item. ORPHAN is a portal
+Four kinds over three ideas, and two more with `--expect` (below). GHOST is a running service with no portal item. ORPHAN is a portal
 item whose service is not in the catalog. ANONYMOUS is a service that answered a request carrying
 no token. A service that is both a ghost and anonymous is reported once, at the top.
 
@@ -286,6 +288,30 @@ was installed without web tier authentication, and the permissions page will not
 It counts as anonymous only when the response looks like a service description. A deployment
 behind IWA or SAML answers an unauthenticated request with HTTP 200 and a login page, so "the
 request did not fail" proves nothing.
+
+**Services that are meant to be public.** Without a list, each of them is a finding on every run,
+and a real leak is one more line in a report nobody reads. `--save-expected --apply` writes a list
+from what the run saw. Read it before you use it, because a service that is public by mistake is in
+it as public:
+
+```
+# Who may read each service with no token. ghostsvc --expect reads this file.
+private Parcels/FeatureServer
+private Roads/MapServer
+public Transport/Rail/MapServer
+```
+
+With `--expect public.txt`, a public service that answers is no longer a finding. Three differences
+are:
+
+- `exposed` (110): a service listed as private answered.
+- `blocked` (90): a service listed as public refused, or is no longer in the catalog.
+- `anonymous` (80): a service the list does not name answered.
+
+A service that gave no clear answer is unknown, not blocked, and the run exits 2 when nothing else
+was found. The list says who may read a service and nothing about items, so a public service with
+no portal item is still an `anonymous-ghost`. The names carry no host, so one list works for each
+route to the same site: run once with the web adaptor in `--server`, and once with port 6443.
 
 A probe can also fail to ask. A service that is down, an HTTP 500 and an error nobody recognises
 leave the question open. Those services are recorded as unknown: the `anonymous` column is empty
@@ -410,7 +436,7 @@ followed by one of the six characters.
 
 | Code | Meaning |
 |---|---|
-| 0 | Every service has a portal item and none answered without a token. Also: `--no-probe` was given and there is no ghost or orphan. That second case says anonymity was not tested, so read the exit code as an answer about ghosts and orphans only. |
+| 0 | Every service has a portal item and none answered without a token, apart from those that `--expect` calls public. Also: `--no-probe` was given and there is no ghost or orphan. That second case says anonymity was not tested, so read the exit code as an answer about ghosts and orphans only. |
 | 1 | There are findings to review. A finding wins over an unanswered probe. |
 | 2 | The server or the portal could not be read, so no list is given. Also: the report file could not be written, the catalog listed no service and there is no orphan, there is no finding and at least one service could not be probed, there is no finding and the enumeration warned, there is no finding and an item url under `rest/services` or `admin/services` could not be keyed, there is no finding and the token is not an organization administrator's or no token was given (see Limits), the password could not be asked for, or an exception the tool did not foresee ended the run. |
 | 64 | Usage error, including an unknown flag or a bad value. |
@@ -609,11 +635,11 @@ followed by one of the six characters.
   `-` or `@`, and a formula character after a space, are not guarded.
 - A service type that is not in the tool's list of ArcGIS service types stops the run with exit 2,
   because the key cannot be built. That is a refusal, not a guess. Add the type to `SERVICE_TYPES`.
-- Coverage is 100 percent of statements and branches on Windows 3.13.2, 2154 statements and 460
-  branches, with no line left out (`python -m coverage run --branch ghostsvc.py --self-test`, then
+- Coverage is 99 percent on Windows 3.13.2, 2307 statements and 514
+  branches. Seven statements in `sanitize_url` and the self-test never ran (`python -m coverage run --branch ghostsvc.py --self-test`, then
   `python -m coverage report -m`). Linux was run without the coverage module, so the Linux run proves
-  the assertions and not the percentage. The Windows 3.9.25, 3.10.20, 3.12.10 and 3.13.2 runs and the
-  Linux 3.12.3 run all print 680 assertions, because the self-test does not branch on the host.
+  the assertions and not the percentage. The Windows 3.9.25, 3.10.20, 3.11.15 and 3.13.2 runs and the
+  Linux 3.12 run all print 701 assertions, because the self-test does not branch on the host.
 
 - The CSV excerpt above was captured from the real-socket block with a one-off script. The self-test asserts the same cells but does not print them.
 - A password that holds an `@` and then a `/` is cut whole, by searching the path for a host-shaped tail after a later `@`. With a user and password in the url, an `@` in the path is read as the credential end.

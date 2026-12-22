@@ -35,6 +35,13 @@ also makes a temporary directory and removes it again.)
         --portal https://portal.example.com/portal --username demo_publisher \\
         --out ghosts.csv --format csv --apply
 
+Some services are meant to be public. --expect names a file that says which,
+and the run then fails on any difference: a private service that answers, a
+public one that refuses, and a service the file does not know that answers.
+--save-expected --apply writes that file from what this run saw.
+
+    python ghostsvc.py --server ... --portal ... --expect public.txt
+
 Exit codes: 0 every service has an item and none answered anonymously (or
 --no-probe was given and no ghost or orphan was found), 1 there are findings to
 review, 2 the server or the portal could not be read, the report could not be
@@ -145,7 +152,9 @@ TOKEN_ENV = "GHOSTSVC_TOKEN"
 # has no portal item is the one this tool exists for: nothing in the org points
 # at it, so no sharing report will ever mention it, and anybody can read it.
 SEVERITY = {
+    "exposed": 110,
     "anonymous-ghost": 100,
+    "blocked": 90,
     "anonymous": 80,
     "ghost": 50,
     "orphan": 20,
@@ -1042,7 +1051,7 @@ class Finding(object):
 
     @property
     def anonymous(self):
-        return self.kind in ("anonymous", "anonymous-ghost")
+        return self.kind in ("anonymous", "anonymous-ghost", "exposed")
 
     def sort_key(self):
         return (-self.severity, self.key,
@@ -1067,6 +1076,7 @@ class Report(object):
         self.unreadable = list(unreadable)
         self.warnings = list(warnings)
         self.caveats = []
+        self.approved = 0     # answered with no token, as --expect says
 
     def of_kind(self, kind):
         return [f for f in self.findings if f.kind == kind]
@@ -1113,15 +1123,56 @@ class Report(object):
             len(self.findings), len(self.services), len(self.items))
 
 
+def catalog_name(svc):
+    """A service as --expect names it: Folder/Name/Type, with no host."""
+    return "/".join(p for p in (svc["folder"], svc["name"], svc["type"]) if p)
+
+
+def parse_expected(text):
+    """The --expect file as {lower-case name: (name, True when public)}.
+
+    One service a line, "public Folder/Name/MapServer" or "private ...". A name
+    listed both ways is refused, because either answer would then pass.
+    """
+    expected = {}
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        access, _space, name = line.partition(" ")
+        name = name.strip().strip("/")
+        if access.lower() not in ("public", "private") or "/" not in name:
+            raise ValueError("line %d must read public or private, then "
+                             "Folder/Name/MapServer" % number)
+        entry = (name, access.lower() == "public")
+        if expected.setdefault(name.lower(), entry)[1] != entry[1]:
+            raise ValueError("line %d lists %s as public and as private"
+                             % (number, name))
+    return expected
+
+
+def expected_text(services, anonymous):
+    """What --save-expected writes: every service, and who could read it."""
+    lines = sorted("%s %s" % ("public" if svc["key"] in anonymous
+                              else "private", catalog_name(svc))
+                   for svc in services)
+    return "\n".join(["# Who may read each service with no token. ghostsvc "
+                      "--expect reads this file."] + lines) + "\n"
+
+
 def reconcile(services, items, anonymous=(), details=None, probes=None,
-              aliases=None):
+              aliases=None, expected=None):
     """Join a server catalog to a portal item list and report the difference.
 
     A service and an item meet when their urls normalise to the same key, which
     is the only reason service_key is worth as much code as it is. Everything
     here is a set operation over those keys. aliases is the --host-alias map,
-    applied to the item side only.
+    applied to the item side only. expected is what parse_expected returned: an
+    anonymous answer it calls public is not a finding, and any answer that
+    differs from it is one.
     """
+    expected = dict(expected or {})
+    approved = 0
     anon = set(anonymous)
     details = details or {}
     by_key = {}
@@ -1163,7 +1214,18 @@ def reconcile(services, items, anonymous=(), details=None, probes=None,
                                 svc.get("url"))]
         claimed.update(id(raw) for raw in mine)
         open_to_all = key in anon
-        if open_to_all and not mine:
+        tested = probes is None or bool(probes.get(key))
+        detail = details.get(key, "")
+        want = expected.pop(catalog_name(svc).lower(), None)
+        if want and tested and want[1] != open_to_all:
+            kind = "exposed" if open_to_all else "blocked"
+            detail = "expected %s: %s%s" % (
+                "public" if want[1] else "private", detail,
+                "" if mine else "; it has no portal item")
+        elif want and want[1] and open_to_all and mine:
+            approved += 1
+            continue
+        elif open_to_all and not mine:
             kind = "anonymous-ghost"
         elif open_to_all:
             kind = "anonymous"
@@ -1171,8 +1233,6 @@ def reconcile(services, items, anonymous=(), details=None, probes=None,
             kind = "ghost"
         else:
             continue
-        tested = probes is None or bool(probes.get(key))
-        detail = details.get(key, "")
         if not mine and (svc.get("folder") or "").lower() in STOCK_FOLDERS:
             detail = (detail + "; " if detail else "") + STOCK_NOTE
         findings.append(Finding(kind, key, svc, mine, detail, tested))
@@ -1183,9 +1243,15 @@ def reconcile(services, items, anonymous=(), details=None, probes=None,
                 # it is never probed and its anonymity is unknown.
                 findings.append(Finding("orphan", key, None, [raw],
                                         tested=False))
+    for name, public in expected.values():
+        if public:
+            findings.append(Finding(
+                "blocked", name, detail="expected public: the catalog does not "
+                "list %s" % name, tested=False))
     report = Report(findings, list(services), list(items), unreadable,
                     probes=probes)
     report.caveats.extend(report_caveats)
+    report.approved = approved
     return report
 
 
@@ -1324,6 +1390,10 @@ def describe(report):
             out.append("Every service on the server has a portal item, but no "
                        "probe got an answer, so nothing is known about who "
                        "can read them.")
+        elif report.approved and not report.untested:
+            out.append("Every service on the server has a portal item, and "
+                       "only the %d that --expect calls public answered "
+                       "without a token." % report.approved)
         elif report.untested:
             out.append("Every service on the server has a portal item, and "
                        "every service that could be probed refused without a "
@@ -1336,6 +1406,9 @@ def describe(report):
     out.append("%d finding(s): %d anonymous, %d ghost(s), %d orphan(s)"
                % (len(report.findings), len(report.anonymous),
                   len(report.ghosts), len(report.orphans)))
+    changed = len(report.of_kind("exposed")) + len(report.of_kind("blocked"))
+    if changed:
+        out.append("%d service(s) differ from --expect" % changed)
     out.append("")
     for finding in report.findings:
         out.append("[%3d] %-16s %s" % (finding.severity, finding.kind,
@@ -4024,6 +4097,116 @@ def self_test():
               and "not one of them answered" not in seen,
               "--no-probe with nothing to report does not claim that none "
               "answered anonymously  <-- pinned defect")
+        # ---- which services are meant to be public
+        listed = os.path.join(workdir, "public.txt")
+        good_items = SITE_ITEMS[:3] + [
+            {"id": "i5", "title": "Rail", "owner": "ann", "type": "Map Service",
+             "access": "public", "created": BASE + 4,
+             "url": REST + "/Transport/Rail/MapServer"}]
+
+        def expecting(text=None, extra=(), **kw):
+            """Run against a site where only Rail answers, unless kw says so."""
+            if text is not None:
+                with io.open(listed, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+            where = site(catalog=Catalog(kw.pop("items", good_items)), **kw)
+            return captured(lambda: serving(where, lambda: main(
+                ARGV + ["--expect", listed] + list(extra))))
+
+        PLAN = ("# reviewed\n\npublic Transport/Rail/MapServer\n"
+                "private Roads/MapServer\nprivate Parcels/FeatureServer\n")
+        code, seen = captured(lambda: serving(
+            site(catalog=Catalog(good_items)), lambda: main(ARGV)))
+        check(code == 1 and "1 anonymous" in seen,
+              "with no list, a service that is meant to be public is a finding "
+              "on every run")
+        code, seen = expecting(PLAN)
+        check(code == 0 and "only the 1 that --expect calls public" in seen,
+              "with one it is not, and the run says what answered")
+        code, seen = expecting(PLAN, anonymous=["Transport/Rail/MapServer",
+                                                "Roads/MapServer"])
+        check(code == 1 and "[110] exposed" in seen
+              and "expected private: answered with" in seen
+              and "1 service(s) differ from --expect" in seen,
+              "a private service that answers is exposed  <-- pinned defect")
+        leak = reconcile([roads], [item("i1", REST + "/Roads/MapServer")],
+                         [roads["key"]],
+                         expected=parse_expected("private Roads/MapServer"))
+        check(finding_record(leak.findings[0])["anonymous"] is True
+              and len(leak.anonymous) == 1,
+              "and the report counts it as anonymous  <-- pinned defect")
+        code, seen = expecting(PLAN, anonymous=[])
+        check(code == 1 and "[ 90] blocked" in seen
+              and "expected public: 499" in seen,
+              "a public service that refuses inside a 200 reply is blocked"
+              "  <-- pinned defect")
+        code, seen = expecting("PRIVATE roads/mapserver\n" + PLAN[:PLAN.index(
+            "private")], anonymous=["Transport/Rail/MapServer",
+                                    "Parcels/FeatureServer"])
+        check(code == 1 and "[ 80] anonymous" in seen and "exposed" not in seen,
+              "a service the list does not know is still reported when it "
+              "answers  <-- pinned defect")
+        code, seen = expecting(PLAN + "public Old/Trails/MapServer\n"
+                               "private Old/Secret/MapServer\n")
+        check(code == 1 and "the catalog does not list Old/Trails/MapServer"
+              in seen and "Old/Secret" not in seen,
+              "a public service that left the catalog is blocked, and a "
+              "private one is not  <-- pinned defect")
+        code, seen = expecting(PLAN, items=SITE_ITEMS[:3])
+        check(code == 1 and "anonymous-ghost" in seen,
+              "the list says who may read a service, so a public service with "
+              "no portal item is still a ghost  <-- pinned defect")
+        code, seen = expecting(PLAN, items=SITE_ITEMS[:3], anonymous=[])
+        check("expected public: 499" in seen
+              and "it has no portal item" in seen,
+              "a blocked service that is a ghost says both")
+        unsure = reconcile([roads], [item("i1", REST + "/Roads/MapServer")],
+                           probes={roads["key"]: False},
+                           expected=parse_expected("public Roads/MapServer"))
+        check(unsure.findings == [] and exit_code(unsure) == 2,
+              "a public service that gave no answer is unknown, not blocked"
+              "  <-- pinned defect")
+
+        for bad, why in (("open Roads/MapServer", "an unknown word"),
+                         ("public Roads", "a name with no type"),
+                         ("public A/MapServer\nprivate a/mapserver",
+                          "one service listed both ways")):
+            code, seen = expecting(bad)
+            check(code == 64 and "line " in seen, "%s is refused" % why)
+        os.remove(listed)
+        check(expecting()[0] == 64, "a list that is not there is refused")
+        code, seen = expecting(extra=["--save-expected"])
+        check("was not saved" in seen and not os.path.exists(listed),
+              "--save-expected without --apply writes nothing")
+        code, seen = expecting(extra=["--save-expected", "--apply"])
+        with io.open(listed, "r", encoding="utf-8") as handle:
+            wrote = handle.read()
+        check("saved 1 public and 2 private" in seen
+              and wrote.splitlines()[1:] == [
+                  "private Parcels/FeatureServer", "private Roads/MapServer",
+                  "public Transport/Rail/MapServer"],
+              "with it the file lists every service and who could read it")
+        check(expecting()[0] == 0, "and the next run passes against that file")
+        real_all = globals()["probe_all"]
+        globals()["probe_all"] = lambda s, *a, **k: (
+            k["unanswered"].add(s[0]["key"]), (set(), {}))[1]
+        try:
+            code, seen = expecting("kept", ["--save-expected", "--apply"])
+        finally:
+            globals()["probe_all"] = real_all
+        with io.open(listed, "r", encoding="utf-8") as handle:
+            check("was not saved" in seen and handle.read() == "kept",
+                  "a run that could not ask every service saves no list"
+                  "  <-- pinned defect")
+        code, seen = captured(lambda: serving(site(), lambda: main(
+            ARGV + ["--expect", workdir, "--save-expected", "--apply"])))
+        check(code == 2 and "could not write" in seen,
+              "a list that cannot be written exits 2")
+        for argv in (["--save-expected"], ["--expect", listed, "--no-probe"]):
+            check(captured(lambda: main(ARGV + argv))[0] == 64,
+                  "%s is a usage error" % " ".join(
+                      a for a in argv if a.startswith("--")))
+
         np_csv = os.path.join(workdir, "noprobe.csv")
         captured(lambda: serving(site(), lambda: main(
             ARGV + ["--no-probe", "--out", np_csv, "--format", "csv",
@@ -4760,6 +4943,15 @@ def _parse(argv):
                     help="skip the anonymous probe. Ghosts and orphans are "
                          "still reported, but nothing is proven about who can "
                          "read them.")
+    ap.add_argument("--expect", metavar="FILE",
+                    help="a file that says which services are meant to be "
+                         "public. Those are not findings, and any service "
+                         "that differs from it is one.")
+    ap.add_argument("--save-expected", dest="save_expected",
+                    action="store_true",
+                    help="write --expect from what this run saw instead of "
+                         "comparing with it. Needs --apply. Read the file "
+                         "before you rely on it.")
     ap.add_argument("--out", help="file to write the report to")
     ap.add_argument("--format", choices=["json", "csv"], default="json",
                     help="report format (default json)")
@@ -4789,8 +4981,9 @@ def _parse(argv):
                          "behind an internal CA. Refused together with "
                          "--username.")
     ap.add_argument("--apply", action="store_true",
-                    help="write the report file. Without this the reconcile "
-                         "is printed and nothing is written.")
+                    help="write the report file and the --save-expected file. "
+                         "Without this the reconcile is printed and nothing "
+                         "is written.")
     ap.add_argument("--self-test", dest="self_test", action="store_true",
                     help="run the offline assertions and exit")
     return ap.parse_args(argv)
@@ -4848,10 +5041,24 @@ def _main(argv):
                   % (label, "<redacted>" if "@" in value
                      else sanitize_url(value)), file=sys.stderr)
             return 64
-    if args.apply and not args.out:
-        print("error: --apply needs --out, the file to write the report to.",
-              file=sys.stderr)
+    if args.apply and not args.out and not args.save_expected:
+        print("error: --apply needs --out, the file to write the report to, "
+              "or --save-expected.", file=sys.stderr)
         return 64
+    if (args.save_expected and not args.expect) or (
+            args.expect and args.no_probe):
+        print("error: --save-expected needs --expect, the file to write, and "
+              "--expect cannot be checked with --no-probe.", file=sys.stderr)
+        return 64
+    expected = None
+    if args.expect and not args.save_expected:
+        try:
+            with io.open(args.expect, "r", encoding="utf-8-sig") as handle:
+                expected = parse_expected(handle.read())
+        except (OSError, ValueError) as exc:
+            print("error: cannot use --expect %s: %s" % (args.expect, exc),
+                  file=sys.stderr)
+            return 64
     if args.insecure and args.username:
         print("error: --insecure with --username would post your password "
               "down an unverified connection. Pass --token instead.",
@@ -4929,7 +5136,7 @@ def _main(argv):
         return 2
 
     report = reconcile(services, list(items.values()), anonymous, details,
-                       probes, aliases)
+                       probes, aliases, expected)
     report.warnings.extend(warnings)
     caveat = role_caveat(me, token)
     if caveat:
@@ -4956,6 +5163,27 @@ def _main(argv):
                       "open in another program, or choose another --out."
                       % (args.out, exc), file=sys.stderr)
                 return 2
+
+    if args.save_expected:
+        print("")
+        if not services or report.untested:
+            print("--expect was not saved, because not every service gave an "
+                  "answer.")
+        elif not args.apply:
+            print("Check only. --expect was not saved. Re-run with --apply.")
+        else:
+            try:
+                with io.open(args.expect, "w", encoding="utf-8") as handle:
+                    handle.write(expected_text(services, anonymous))
+            except OSError as exc:
+                print("error: could not write %s: %s" % (args.expect, exc),
+                      file=sys.stderr)
+                return 2
+            say("saved %d public and %d private service(s) to %s. Read it "
+                "before you rely on it: a service that is public by mistake "
+                "is in it as public." % (
+                    len(anonymous), len(services) - len(anonymous),
+                    args.expect))
 
     return exit_code(report)
 
